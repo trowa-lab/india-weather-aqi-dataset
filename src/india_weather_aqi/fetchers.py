@@ -19,7 +19,7 @@ from .config import (
 )
 
 
-def request_json(url: str, params: dict, retries: int = 6, backoff: float = 3.0, timeout: int = 180):
+def request_json(url: str, params: dict, retries: int = 6, backoff: float = 3.0, timeout: int = 45):
     """Perform GET request with exponential backoff on rate limits and transient 5xx errors."""
     for attempt in range(1, retries + 1):
         try:

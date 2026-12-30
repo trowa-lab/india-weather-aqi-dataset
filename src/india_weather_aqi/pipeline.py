@@ -21,6 +21,8 @@ from .fetchers import fetch_batch_aq, fetch_batch_weather, fetch_metno_weather, 
 from .storage import (
     download_existing_hourly,
     has_existing_history,
+    load_backfill_checkpoint,
+    save_backfill_checkpoint,
     save_partitioned_dataset,
     upload_to_huggingface,
     upload_to_kaggle,
@@ -60,9 +62,21 @@ def run_pipeline(
         batch_size = 25
 
     total_batches = (len(cities_df) - 1) // batch_size + 1
-    for i in range(0, len(cities_df), batch_size):
+    start_batch = (load_backfill_checkpoint() + 1) if mode == "backfill" else 0
+    if mode == "backfill" and start_batch > 0:
+        logging.info(f"Resuming backfill from batch {start_batch + 1}/{total_batches}")
+
+    run_start = time.monotonic()
+    last_completed = start_batch - 1
+
+    for batch_idx in range(start_batch, total_batches):
+        if mode == "backfill" and (time.monotonic() - run_start) > 40 * 60:
+            logging.info("Reached 40-minute time budget; checkpointing progress and exiting cleanly.")
+            break
+
+        i = batch_idx * batch_size
         batch = cities_df.iloc[i : i + batch_size]
-        logging.info(f"Fetching batch {i // batch_size + 1}/{total_batches} ({len(batch)} cities)...")
+        logging.info(f"Fetching batch {batch_idx + 1}/{total_batches} ({len(batch)} cities)...")
         try:
             df_w = fetch_batch_weather(batch, start_date, end_date)
         except Exception as exc:
@@ -96,7 +110,8 @@ def run_pipeline(
         if not df_w.empty and not df_aq.empty:
             merged = pd.merge(df_w, df_aq, on=["city", "time"], how="inner")
             merged_batches.append(merged)
-        time.sleep(2.0)
+        last_completed = batch_idx
+        time.sleep(1.0)
 
     if not merged_batches:
         raise RuntimeError("No data fetched from Open-Meteo.")
@@ -105,10 +120,10 @@ def run_pipeline(
 
     if out_path:
         out_path.mkdir(parents=True, exist_ok=True)
-        _finalize(new_df, cities_df, mode, out_path, upload)
+        _finalize(new_df, cities_df, mode, out_path, upload, last_completed, total_batches)
     else:
         with tempfile.TemporaryDirectory() as tmp:
-            _finalize(new_df, cities_df, mode, Path(tmp), upload)
+            _finalize(new_df, cities_df, mode, Path(tmp), upload, last_completed, total_batches)
 
 
 def _finalize(
@@ -117,21 +132,24 @@ def _finalize(
     mode: str,
     out_dir: Path,
     upload: bool,
+    last_completed: int,
+    total_batches: int,
 ) -> None:
-    if mode == "update":
-        old_df = download_existing_hourly(out_dir)
-        if old_df is not None and not old_df.empty:
-            new_df["timestamp"] = pd.to_datetime(new_df["time"])
-            new_df = new_df.drop(columns=["time"])
-            combined = pd.concat([old_df, new_df], ignore_index=True)
-            combined = combined.drop_duplicates(subset=["city", "timestamp"], keep="last")
-            cutoff_ts = pd.Timestamp.now() - pd.Timedelta(days=DEFAULT_BACKFILL_DAYS)
-            new_df = combined[combined["timestamp"] >= cutoff_ts]
-            logging.info(f"Merged with existing history -> {len(new_df):,} rows.")
+    old_df = download_existing_hourly(out_dir)
+    if old_df is not None and not old_df.empty:
+        new_df["timestamp"] = pd.to_datetime(new_df["time"])
+        new_df = new_df.drop(columns=["time"])
+        combined = pd.concat([old_df, new_df], ignore_index=True)
+        combined = combined.drop_duplicates(subset=["city", "timestamp"], keep="last")
+        cutoff_ts = pd.Timestamp.now() - pd.Timedelta(days=DEFAULT_BACKFILL_DAYS)
+        new_df = combined[combined["timestamp"] >= cutoff_ts]
+        logging.info(f"Merged with existing history -> {len(new_df):,} rows.")
 
     hourly_df = engineer_features(new_df)
     daily_df = build_daily_table(hourly_df)
     summary = save_partitioned_dataset(hourly_df, daily_df, cities_df, out_dir)
+    if mode == "backfill":
+        save_backfill_checkpoint(out_dir, last_completed, total_batches)
     logging.info(f"Saved partitioned dataset: {summary}")
 
     if upload:

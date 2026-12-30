@@ -55,6 +55,39 @@ def save_partitioned_dataset(
     return summary
 
 
+def load_backfill_checkpoint() -> int:
+    """Return the last completed batch index (0-based) from Hugging Face Hub, or -1."""
+    repo_id = os.environ.get("HF_REPO_ID")
+    if not repo_id:
+        return -1
+    try:
+        from huggingface_hub import hf_hub_download
+
+        path = hf_hub_download(
+            repo_id=repo_id,
+            filename="metadata/backfill_checkpoint.json",
+            repo_type="dataset",
+            token=os.environ.get("HF_TOKEN"),
+        )
+        data = json.loads(Path(path).read_text(encoding="utf-8"))
+        return int(data.get("last_completed_batch", -1))
+    except Exception:
+        return -1
+
+
+def save_backfill_checkpoint(out_dir: Path, last_completed_batch: int, total_batches: int) -> None:
+    """Write backfill checkpoint metadata."""
+    meta_root = out_dir / "metadata"
+    meta_root.mkdir(parents=True, exist_ok=True)
+    payload = {
+        "last_completed_batch": last_completed_batch,
+        "total_batches": total_batches,
+        "completed": last_completed_batch >= total_batches - 1,
+        "updated_at_utc": datetime.now(timezone.utc).isoformat(),
+    }
+    (meta_root / "backfill_checkpoint.json").write_text(json.dumps(payload, indent=2), encoding="utf-8")
+
+
 def has_existing_history(out_dir: Path | None = None) -> bool:
     """Check if 1-year history already exists locally or on Hugging Face Hub."""
     if out_dir and (out_dir / "metadata" / "dataset_summary.json").exists():

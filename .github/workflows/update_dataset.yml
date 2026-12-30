@@ -1,0 +1,48 @@
+name: Update India Weather & AQI Dataset
+
+on:
+  # Schedule disabled until repository secrets (HF_TOKEN, KAGGLE_KEY, etc.) are added
+  # schedule:
+  #   # Runs every 2 hours
+  #   - cron: "0 */2 * * *"
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "Pipeline mode: auto, update (last 48h), or backfill (365 days)"
+        required: true
+        default: "auto"
+        type: choice
+        options:
+          - auto
+          - update
+          - backfill
+
+jobs:
+  update-dataset:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: "pip"
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Run dataset pipeline
+        env:
+          PYTHONPATH: src
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+          HF_REPO_ID: ${{ secrets.HF_REPO_ID }}
+          KAGGLE_USERNAME: ${{ secrets.KAGGLE_USERNAME }}
+          KAGGLE_KEY: ${{ secrets.KAGGLE_KEY }}
+          KAGGLE_DATASET_ID: ${{ secrets.KAGGLE_DATASET_ID }}
+        run: |
+          MODE="${{ github.event.inputs.mode || 'auto' }}"
+          python -m india_weather_aqi.pipeline --mode "$MODE" --upload

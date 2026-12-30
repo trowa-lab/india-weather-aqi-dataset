@@ -110,8 +110,11 @@ def run_pipeline(
         if not df_w.empty and not df_aq.empty:
             merged = pd.merge(df_w, df_aq, on=["city", "time"], how="inner")
             merged_batches.append(merged)
+            if mode == "backfill" and upload:
+                with tempfile.TemporaryDirectory() as tmp:
+                    _finalize(merged, cities_df, mode, Path(tmp), upload_hf=True, upload_kg=False, last_completed=batch_idx, total_batches=total_batches)
         last_completed = batch_idx
-        time.sleep(1.0)
+        time.sleep(4.0)
 
     if not merged_batches:
         raise RuntimeError("No data fetched from Open-Meteo.")
@@ -120,10 +123,10 @@ def run_pipeline(
 
     if out_path:
         out_path.mkdir(parents=True, exist_ok=True)
-        _finalize(new_df, cities_df, mode, out_path, upload, last_completed, total_batches)
+        _finalize(new_df, cities_df, mode, out_path, upload_hf=upload, upload_kg=upload, last_completed=last_completed, total_batches=total_batches)
     else:
         with tempfile.TemporaryDirectory() as tmp:
-            _finalize(new_df, cities_df, mode, Path(tmp), upload, last_completed, total_batches)
+            _finalize(new_df, cities_df, mode, Path(tmp), upload_hf=upload, upload_kg=upload, last_completed=last_completed, total_batches=total_batches)
 
 
 def _finalize(
@@ -131,7 +134,8 @@ def _finalize(
     cities_df: pd.DataFrame,
     mode: str,
     out_dir: Path,
-    upload: bool,
+    upload_hf: bool,
+    upload_kg: bool,
     last_completed: int,
     total_batches: int,
 ) -> None:
@@ -152,8 +156,9 @@ def _finalize(
         save_backfill_checkpoint(out_dir, last_completed, total_batches)
     logging.info(f"Saved partitioned dataset: {summary}")
 
-    if upload:
+    if upload_hf:
         upload_to_huggingface(out_dir, readme_path=PROJECT_ROOT / "README.md")
+    if upload_kg:
         upload_to_kaggle(out_dir)
 
 

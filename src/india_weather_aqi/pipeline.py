@@ -17,7 +17,7 @@ from .config import (
     PROJECT_ROOT,
 )
 from .features import build_daily_table, engineer_features
-from .fetchers import fetch_batch_aq, fetch_batch_weather
+from .fetchers import fetch_batch_aq, fetch_batch_weather, fetch_metno_weather, fetch_openaq_fallback
 from .storage import (
     download_existing_hourly,
     has_existing_history,
@@ -56,12 +56,43 @@ def run_pipeline(
     logging.info(f"Mode={mode} | Cities={len(cities_df)} | Range={start_date} to {end_date}")
     merged_batches = []
 
+    if mode == "backfill" and batch_size > 25:
+        batch_size = 25
+
     total_batches = (len(cities_df) - 1) // batch_size + 1
     for i in range(0, len(cities_df), batch_size):
         batch = cities_df.iloc[i : i + batch_size]
         logging.info(f"Fetching batch {i // batch_size + 1}/{total_batches} ({len(batch)} cities)...")
-        df_w = fetch_batch_weather(batch, start_date, end_date)
-        df_aq = fetch_batch_aq(batch, start_date, end_date)
+        try:
+            df_w = fetch_batch_weather(batch, start_date, end_date)
+        except Exception as exc:
+            logging.warning(f"Open-Meteo weather failed ({exc}); falling back to api.met.no...")
+            w_frames = []
+            for row in batch.itertuples():
+                try:
+                    df_m = fetch_metno_weather(row.lat, row.lon)
+                    if not df_m.empty:
+                        df_m["city"] = row.city
+                        df_m["state_code"] = row.state_code
+                        df_m["lat"] = row.lat
+                        df_m["lon"] = row.lon
+                        w_frames.append(df_m)
+                except Exception:
+                    pass
+            df_w = pd.concat(w_frames, ignore_index=True) if w_frames else pd.DataFrame()
+
+        try:
+            df_aq = fetch_batch_aq(batch, start_date, end_date)
+        except Exception as exc:
+            logging.warning(f"Open-Meteo AQ failed ({exc}); falling back to OpenAQ...")
+            aq_frames = []
+            for row in batch.itertuples():
+                df_o = fetch_openaq_fallback(row.lat, row.lon)
+                if not df_o.empty:
+                    df_o["city"] = row.city
+                    aq_frames.append(df_o)
+            df_aq = pd.concat(aq_frames, ignore_index=True) if aq_frames else pd.DataFrame()
+
         if not df_w.empty and not df_aq.empty:
             merged = pd.merge(df_w, df_aq, on=["city", "time"], how="inner")
             merged_batches.append(merged)

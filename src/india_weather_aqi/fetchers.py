@@ -1,6 +1,7 @@
 """API fetchers for Open-Meteo (batched) and MET Norway (api.met.no)."""
 
 import logging
+import os
 import time
 from datetime import date, timedelta
 
@@ -18,11 +19,11 @@ from .config import (
 )
 
 
-def request_json(url: str, params: dict, retries: int = 6, backoff: float = 3.0):
+def request_json(url: str, params: dict, retries: int = 6, backoff: float = 3.0, timeout: int = 180):
     """Perform GET request with exponential backoff on rate limits and transient 5xx errors."""
     for attempt in range(1, retries + 1):
         try:
-            resp = requests.get(url, params=params, timeout=60)
+            resp = requests.get(url, params=params, timeout=timeout)
             if resp.status_code in (429, 502, 503, 504):
                 wait = backoff * attempt * 2
                 logging.warning(f"API status {resp.status_code}. Sleeping {wait:.1f}s...")
@@ -126,6 +127,43 @@ def fetch_metno_weather(lat: float, lon: float) -> pd.DataFrame:
             }
         )
     return pd.DataFrame(rows)
+
+
+def fetch_openaq_fallback(lat: float, lon: float) -> pd.DataFrame:
+    """Fallback air quality fetcher using OpenAQ v3 API (nearest station within 25km)."""
+    headers = {}
+    api_key = os.environ.get("OPENAQ_API_KEY")
+    if api_key:
+        headers["X-API-Key"] = api_key
+    try:
+        resp = requests.get(
+            "https://api.openaq.org/v3/locations",
+            params={"coordinates": f"{round(lat, 4)},{round(lon, 4)}", "radius": 25000, "limit": 1},
+            headers=headers,
+            timeout=30,
+        )
+        if resp.status_code != 200:
+            return pd.DataFrame()
+        results = resp.json().get("results", [])
+        if not results:
+            return pd.DataFrame()
+        loc_id = results[0]["id"]
+        latest = requests.get(
+            f"https://api.openaq.org/v3/locations/{loc_id}/latest",
+            headers=headers,
+            timeout=30,
+        )
+        if latest.status_code != 200:
+            return pd.DataFrame()
+        vals = {"time": pd.Timestamp.now().strftime("%Y-%m-%dT%H:00")}
+        for item in latest.json().get("results", []):
+            param = item.get("parameter", {}).get("name")
+            if param in ("pm25", "pm10", "no2", "co", "o3"):
+                key = {"pm25": "pm2_5", "o3": "ozone"}.get(param, param)
+                vals[key] = item.get("value")
+        return pd.DataFrame([vals])
+    except Exception:
+        return pd.DataFrame()
 
 
 def fetch_batch_aq(cities_batch: pd.DataFrame, start_date: date, end_date: date) -> pd.DataFrame:

@@ -1,10 +1,9 @@
 name: Update India Weather & AQI Dataset
 
 on:
-  # Schedule disabled until repository secrets (HF_TOKEN, KAGGLE_KEY, etc.) are added
-  # schedule:
-  #   # Runs every 2 hours
-  #   - cron: "0 */2 * * *"
+  schedule:
+    # Runs every 2 hours
+    - cron: "0 */2 * * *"
   workflow_dispatch:
     inputs:
       mode:

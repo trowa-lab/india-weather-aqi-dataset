@@ -145,9 +145,17 @@ def upload_to_kaggle(out_dir: Path) -> None:
 
     api = KaggleApi()
     api.authenticate()
-    api.dataset_create_version(
-        folder=str(out_dir),
-        version_notes=f"Automated 2-hourly update ({date.today().isoformat()})",
-        dir_mode="zip",
-    )
-    logging.info(f"Uploaded dataset version to Kaggle: https://www.kaggle.com/datasets/{dataset_id}")
+    try:
+        api.dataset_create_version(
+            folder=str(out_dir),
+            version_notes=f"Automated 2-hourly update ({date.today().isoformat()})",
+            dir_mode="zip",
+        )
+        logging.info(f"Updated Kaggle dataset: https://www.kaggle.com/datasets/{dataset_id}")
+    except Exception:
+        api.dataset_create_new(
+            folder=str(out_dir),
+            public=True,
+            dir_mode="zip",
+        )
+        logging.info(f"Created new Kaggle dataset: https://www.kaggle.com/datasets/{dataset_id}")

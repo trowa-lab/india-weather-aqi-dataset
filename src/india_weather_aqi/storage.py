@@ -89,17 +89,28 @@ def save_backfill_checkpoint(out_dir: Path, last_completed_batch: int, total_bat
 
 
 def has_existing_history(out_dir: Path | None = None) -> bool:
-    """Check if 1-year history already exists locally or on Hugging Face Hub."""
+    """Check if 1-year backfill is complete locally or on Hugging Face Hub."""
     if out_dir and (out_dir / "metadata" / "dataset_summary.json").exists():
+        cp = out_dir / "metadata" / "backfill_checkpoint.json"
+        if cp.exists():
+            return bool(json.loads(cp.read_text(encoding="utf-8")).get("completed", True))
         return True
 
     repo_id = os.environ.get("HF_REPO_ID")
     if repo_id:
         try:
-            from huggingface_hub import HfApi
+            from huggingface_hub import HfApi, hf_hub_download
 
             api = HfApi(token=os.environ.get("HF_TOKEN"))
             files = api.list_repo_files(repo_id=repo_id, repo_type="dataset")
+            if "metadata/backfill_checkpoint.json" in files:
+                cp_path = hf_hub_download(
+                    repo_id=repo_id,
+                    filename="metadata/backfill_checkpoint.json",
+                    repo_type="dataset",
+                    token=os.environ.get("HF_TOKEN"),
+                )
+                return bool(json.loads(Path(cp_path).read_text(encoding="utf-8")).get("completed", True))
             return "metadata/dataset_summary.json" in files
         except Exception:
             return False

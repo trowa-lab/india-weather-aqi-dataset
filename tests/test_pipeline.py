@@ -10,7 +10,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from india_weather_aqi.cpcb_aqi import add_cpcb_aqi_features, categorize_aqi, compute_sub_index
 from india_weather_aqi.features import build_daily_table, engineer_features
-from india_weather_aqi.storage import save_partitioned_dataset
+from india_weather_aqi.storage import merge_and_save_by_partition, save_partitioned_dataset
 
 
 def test_cpcb_sub_index_breakpoints():
@@ -74,3 +74,64 @@ def test_engineer_features_daily_and_partitioned_storage(tmp_path):
     assert (tmp_path / "hourly" / "year=2026" / "month=12" / "data.parquet").exists()
     assert (tmp_path / "daily" / "year=2026" / "month=12" / "data.csv").exists()
     assert (tmp_path / "metadata" / "dataset_summary.json").exists()
+
+
+def test_merge_and_save_by_partition_dedup_and_float32(tmp_path):
+    cities = pd.DataFrame(
+        [
+            {"city": "Delhi", "state_code": "07", "lat": 28.65, "lon": 77.23},
+            {"city": "Mumbai", "state_code": "16", "lat": 19.07, "lon": 72.88},
+        ]
+    )
+    batch1 = engineer_features(
+        pd.DataFrame(
+            {
+                "city": ["Delhi"],
+                "state_code": ["07"],
+                "lat": [28.65],
+                "lon": [77.23],
+                "time": ["2026-12-30T00:00"],
+                "temperature_2m": [12.0],
+                "relative_humidity": [80.0],
+                "wind_speed_10m": [5.0],
+                "precipitation": [0.0],
+                "pm2_5": [60.0],
+                "pm10": [100.0],
+                "no2": [40.0],
+                "co": [1000.0],
+                "ozone": [30.0],
+            }
+        )
+    )
+    batch2 = engineer_features(
+        pd.DataFrame(
+            {
+                "city": ["Delhi", "Mumbai"],
+                "state_code": ["07", "16"],
+                "lat": [28.65, 19.07],
+                "lon": [77.23, 72.88],
+                "time": ["2026-12-30T00:00", "2026-12-30T01:00"],
+                "temperature_2m": [13.0, 26.0],
+                "relative_humidity": [78.0, 65.0],
+                "wind_speed_10m": [6.0, 8.0],
+                "precipitation": [0.0, 0.0],
+                "pm2_5": [65.0, 35.0],
+                "pm10": [110.0, 55.0],
+                "no2": [42.0, 25.0],
+                "co": [1050.0, 800.0],
+                "ozone": [31.0, 40.0],
+            }
+        )
+    )
+    s1 = merge_and_save_by_partition([batch1], cities, tmp_path)
+    assert s1["total_hourly_rows"] == 1
+    assert s1["unique_cities"] == 1
+
+    s2 = merge_and_save_by_partition([batch2], cities, tmp_path, existing_root=tmp_path)
+    assert s2["total_hourly_rows"] == 2
+    assert s2["unique_cities"] == 2
+
+    df_out = pd.read_parquet(tmp_path / "hourly" / "year=2026" / "month=12" / "data.parquet")
+    assert df_out["temperature_2m"].dtype == "float32"
+    delhi_temp = df_out.loc[df_out["city"] == "Delhi", "temperature_2m"].iloc[0]
+    assert delhi_temp == pytest.approx(13.0)

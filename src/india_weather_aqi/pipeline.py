@@ -20,8 +20,10 @@ from .features import build_daily_table, engineer_features
 from .fetchers import fetch_batch_aq, fetch_batch_weather, fetch_metno_weather, fetch_openaq_fallback
 from .storage import (
     download_existing_hourly,
+    download_existing_snapshot_dir,
     has_existing_history,
     load_backfill_checkpoint,
+    merge_and_save_by_partition,
     save_backfill_checkpoint,
     save_partitioned_dataset,
     upload_to_huggingface,
@@ -69,114 +71,115 @@ def run_pipeline(
     run_start = time.monotonic()
     last_completed = start_batch - 1
 
-    # Load existing history once at startup instead of re-downloading every batch
-    existing_df = download_existing_hourly(out_path) if (mode == "backfill" and out_path) else (download_existing_hourly(Path(".")) if mode == "backfill" else None)
+    # Track existing partitions on disk (never load all 13 months into RAM at once)
+    existing_root: Path | None = None
+    if mode == "backfill":
+        if out_path and (out_path / "hourly").exists() and any((out_path / "hourly").rglob("*.parquet")):
+            existing_root = out_path
+        else:
+            existing_root = download_existing_snapshot_dir()
 
-    for batch_idx in range(start_batch, total_batches):
-        if mode == "backfill" and (time.monotonic() - run_start) > 35 * 60:
-            logging.info("Reached 35-minute time budget; checkpointing progress and exiting cleanly.")
-            break
+    work_tmp = None
+    if out_path:
+        work_dir = out_path
+        work_dir.mkdir(parents=True, exist_ok=True)
+    else:
+        work_tmp = tempfile.TemporaryDirectory()
+        work_dir = Path(work_tmp.name)
 
-        i = batch_idx * batch_size
-        batch = cities_df.iloc[i : i + batch_size]
-        logging.info(f"Fetching batch {batch_idx + 1}/{total_batches} ({len(batch)} cities)...")
-        try:
-            df_w = fetch_batch_weather(batch, start_date, end_date)
-        except Exception as exc:
-            logging.warning(f"Open-Meteo weather failed ({exc}); falling back to api.met.no...")
-            w_frames = []
-            for row in batch.itertuples():
-                try:
-                    df_m = fetch_metno_weather(row.lat, row.lon)
-                    if not df_m.empty:
-                        df_m["city"] = row.city
-                        df_m["state_code"] = row.state_code
-                        df_m["lat"] = row.lat
-                        df_m["lon"] = row.lon
-                        w_frames.append(df_m)
-                except Exception:
-                    pass
-            df_w = pd.concat(w_frames, ignore_index=True) if w_frames else pd.DataFrame()
+    try:
+        for batch_idx in range(start_batch, total_batches):
+            if mode == "backfill" and (time.monotonic() - run_start) > 45 * 60:
+                logging.info("Reached 45-minute time budget; checkpointing progress and exiting cleanly.")
+                break
 
-        try:
-            df_aq = fetch_batch_aq(batch, start_date, end_date)
-        except Exception as exc:
-            logging.warning(f"Open-Meteo AQ failed ({exc}); falling back to OpenAQ...")
-            aq_frames = []
-            for row in batch.itertuples():
-                df_o = fetch_openaq_fallback(row.lat, row.lon)
-                if not df_o.empty:
-                    df_o["city"] = row.city
-                    aq_frames.append(df_o)
-            df_aq = pd.concat(aq_frames, ignore_index=True) if aq_frames else pd.DataFrame()
+            i = batch_idx * batch_size
+            batch = cities_df.iloc[i : i + batch_size]
+            logging.info(f"Fetching batch {batch_idx + 1}/{total_batches} ({len(batch)} cities)...")
+            try:
+                df_w = fetch_batch_weather(batch, start_date, end_date)
+            except Exception as exc:
+                logging.warning(f"Open-Meteo weather failed ({exc}); falling back to api.met.no...")
+                w_frames = []
+                for row in batch.itertuples():
+                    try:
+                        df_m = fetch_metno_weather(row.lat, row.lon)
+                        if not df_m.empty:
+                            df_m["city"] = row.city
+                            df_m["state_code"] = row.state_code
+                            df_m["lat"] = row.lat
+                            df_m["lon"] = row.lon
+                            w_frames.append(df_m)
+                    except Exception:
+                        pass
+                df_w = pd.concat(w_frames, ignore_index=True) if w_frames else pd.DataFrame()
 
-        if not df_w.empty and not df_aq.empty:
-            merged = pd.merge(df_w, df_aq, on=["city", "time"], how="inner")
-            # Engineer features only for the new 25-city batch (fast & low RAM)
-            merged_batches.append(engineer_features(merged))
-        last_completed = batch_idx
+            try:
+                df_aq = fetch_batch_aq(batch, start_date, end_date)
+            except Exception as exc:
+                logging.warning(f"Open-Meteo AQ failed ({exc}); falling back to OpenAQ...")
+                aq_frames = []
+                for row in batch.itertuples():
+                    df_o = fetch_openaq_fallback(row.lat, row.lon)
+                    if not df_o.empty:
+                        df_o["city"] = row.city
+                        aq_frames.append(df_o)
+                df_aq = pd.concat(aq_frames, ignore_index=True) if aq_frames else pd.DataFrame()
 
-        # Checkpoint to Hugging Face every 10 batches during backfill
-        if mode == "backfill" and upload and merged_batches and ((batch_idx + 1 - start_batch) % 10 == 0):
-            with tempfile.TemporaryDirectory() as tmp:
-                _save_and_upload_backfill(existing_df, merged_batches, cities_df, Path(tmp), last_completed, total_batches, upload_hf=True, upload_kg=False)
-                # Refresh existing_df in memory and clear pending batch buffer
-                existing_df = _merge_frames(existing_df, merged_batches)
+            if not df_w.empty and not df_aq.empty:
+                merged = pd.merge(df_w, df_aq, on=["city", "time"], how="inner")
+                merged_batches.append(engineer_features(merged))
+            last_completed = batch_idx
+
+            # Checkpoint per-month partitions to Hugging Face every 10 batches
+            if mode == "backfill" and upload and merged_batches and ((batch_idx + 1 - start_batch) % 10 == 0):
+                summary = merge_and_save_by_partition(
+                    merged_batches, cities_df, work_dir, existing_root=existing_root
+                )
+                save_backfill_checkpoint(work_dir, last_completed, total_batches)
+                logging.info(
+                    f"Checkpoint saved at batch {last_completed + 1}/{total_batches}: "
+                    f"{summary['total_hourly_rows']:,} rows, {summary['unique_cities']} cities."
+                )
+                upload_to_huggingface(work_dir, readme_path=PROJECT_ROOT / "README.md")
+                existing_root = work_dir
                 merged_batches.clear()
 
-        time.sleep(3.0)
+            time.sleep(3.0)
 
-    if not merged_batches and existing_df is None:
-        raise RuntimeError("No data fetched from Open-Meteo.")
+        if not merged_batches and existing_root is None:
+            raise RuntimeError("No data fetched from Open-Meteo.")
 
-    if mode == "backfill":
-        if out_path:
-            out_path.mkdir(parents=True, exist_ok=True)
-            _save_and_upload_backfill(existing_df, merged_batches, cities_df, out_path, last_completed, total_batches, upload_hf=upload, upload_kg=upload)
+        if mode == "backfill":
+            if merged_batches:
+                summary = merge_and_save_by_partition(
+                    merged_batches, cities_df, work_dir, existing_root=existing_root
+                )
+                save_backfill_checkpoint(work_dir, last_completed, total_batches)
+                logging.info(
+                    f"Final checkpoint saved at batch {last_completed + 1}/{total_batches}: "
+                    f"{summary['total_hourly_rows']:,} rows, {summary['unique_cities']} cities."
+                )
+                merged_batches.clear()
+                if upload:
+                    upload_to_huggingface(work_dir, readme_path=PROJECT_ROOT / "README.md")
+                    if last_completed >= total_batches - 1:
+                        upload_to_kaggle(work_dir)
         else:
-            with tempfile.TemporaryDirectory() as tmp:
-                _save_and_upload_backfill(existing_df, merged_batches, cities_df, Path(tmp), last_completed, total_batches, upload_hf=upload, upload_kg=upload)
-    else:
-        new_df = pd.concat(merged_batches, ignore_index=True)
-        if out_path:
-            out_path.mkdir(parents=True, exist_ok=True)
-            _finalize(new_df, cities_df, mode, out_path, upload_hf=upload, upload_kg=upload, last_completed=last_completed, total_batches=total_batches)
-        else:
-            with tempfile.TemporaryDirectory() as tmp:
-                _finalize(new_df, cities_df, mode, Path(tmp), upload_hf=upload, upload_kg=upload, last_completed=last_completed, total_batches=total_batches)
-
-
-def _merge_frames(existing_df: pd.DataFrame | None, new_frames: list[pd.DataFrame]) -> pd.DataFrame:
-    frames = []
-    if existing_df is not None and not existing_df.empty:
-        frames.append(existing_df)
-    frames.extend(new_frames)
-    combined = pd.concat(frames, ignore_index=True)
-    combined["timestamp"] = pd.to_datetime(combined["timestamp"])
-    combined = combined.drop_duplicates(subset=["city", "timestamp"], keep="last")
-    cutoff_ts = pd.Timestamp.now() - pd.Timedelta(days=DEFAULT_BACKFILL_DAYS)
-    return combined[combined["timestamp"] >= cutoff_ts]
-
-
-def _save_and_upload_backfill(
-    existing_df: pd.DataFrame | None,
-    new_frames: list[pd.DataFrame],
-    cities_df: pd.DataFrame,
-    out_dir: Path,
-    last_completed: int,
-    total_batches: int,
-    upload_hf: bool,
-    upload_kg: bool,
-) -> None:
-    hourly_df = _merge_frames(existing_df, new_frames)
-    daily_df = build_daily_table(hourly_df)
-    summary = save_partitioned_dataset(hourly_df, daily_df, cities_df, out_dir)
-    save_backfill_checkpoint(out_dir, last_completed, total_batches)
-    logging.info(f"Checkpoint saved at batch {last_completed + 1}/{total_batches}: {summary['total_hourly_rows']:,} rows, {summary['unique_cities']} cities.")
-    if upload_hf:
-        upload_to_huggingface(out_dir, readme_path=PROJECT_ROOT / "README.md")
-    if upload_kg and last_completed >= total_batches - 1:
-        upload_to_kaggle(out_dir)
+            new_df = pd.concat(merged_batches, ignore_index=True)
+            _finalize(
+                new_df,
+                cities_df,
+                mode,
+                work_dir,
+                upload_hf=upload,
+                upload_kg=upload,
+                last_completed=last_completed,
+                total_batches=total_batches,
+            )
+    finally:
+        if work_tmp is not None:
+            work_tmp.cleanup()
 
 
 def _finalize(

@@ -71,13 +71,12 @@ def run_pipeline(
     run_start = time.monotonic()
     last_completed = start_batch - 1
 
-    # Track existing partitions on disk (never load all 13 months into RAM at once)
+    # Track existing partitions on disk (never load all months into RAM at once)
     existing_root: Path | None = None
-    if mode == "backfill":
-        if out_path and (out_path / "hourly").exists() and any((out_path / "hourly").rglob("*.parquet")):
-            existing_root = out_path
-        else:
-            existing_root = download_existing_snapshot_dir()
+    if out_path and (out_path / "hourly").exists() and any((out_path / "hourly").rglob("*.parquet")):
+        existing_root = out_path
+    else:
+        existing_root = download_existing_snapshot_dir()
 
     work_tmp = None
     if out_path:
@@ -166,17 +165,17 @@ def run_pipeline(
                     if last_completed >= total_batches - 1:
                         upload_to_kaggle(work_dir)
         else:
-            new_df = pd.concat(merged_batches, ignore_index=True)
-            _finalize(
-                new_df,
-                cities_df,
-                mode,
-                work_dir,
-                upload_hf=upload,
-                upload_kg=upload,
-                last_completed=last_completed,
-                total_batches=total_batches,
+            summary = merge_and_save_by_partition(
+                merged_batches, cities_df, work_dir, existing_root=existing_root
             )
+            logging.info(
+                f"2-hourly update saved: {summary['total_hourly_rows']:,} hourly rows, "
+                f"{summary['total_daily_rows']:,} daily rows, {summary['unique_cities']} cities."
+            )
+            merged_batches.clear()
+            if upload:
+                upload_to_huggingface(work_dir, readme_path=PROJECT_ROOT / "README.md")
+                upload_to_kaggle(work_dir)
     finally:
         if work_tmp is not None:
             work_tmp.cleanup()
